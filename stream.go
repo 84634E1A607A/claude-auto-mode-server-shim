@@ -23,13 +23,10 @@ func (v *review) stream(ctx context.Context, src io.Reader, dst io.Writer) error
 	var frame, data bytes.Buffer
 	var calls []*pending
 	byIndex := map[int]*pending{}
-	last, total := -1, 0
+	last := -1
 	for {
 		line, err := r.ReadSlice('\n')
 		frame.Write(line)
-		if frame.Len() > maxBody {
-			return errors.New("oversized SSE event")
-		}
 		if err == bufio.ErrBufferFull {
 			continue
 		}
@@ -74,12 +71,10 @@ func (v *review) stream(ctx context.Context, src io.Reader, dst io.Writer) error
 				c := &pending{block: event.Block, index: i}
 				calls = append(calls, c)
 				byIndex[i] = c
-				total += len(c.Input)
 			}
 		case "content_block_delta":
 			if c := byIndex[i]; c != nil && event.Delta.Type == "input_json_delta" {
 				c.partial = append(c.partial, event.Delta.Partial...)
-				total += len(event.Delta.Partial)
 			}
 		case "content_block_stop":
 			if c := byIndex[i]; c != nil {
@@ -106,9 +101,6 @@ func (v *review) stream(ctx context.Context, src io.Reader, dst io.Writer) error
 				msg["delta"] = encode(delta)
 				raw = replaceData(raw, encode(msg))
 			}
-		}
-		if total > maxBody {
-			return errors.New("oversized streamed tool input")
 		}
 		if _, err := dst.Write(raw); err != nil {
 			return err

@@ -8,7 +8,7 @@ no runtime dependencies or changes to the inference server.
 ## Quick start with Docker
 
 The public GitHub Container Registry image
-targets **Linux amd64**. Use `v0.0.1` for this release or
+targets **Linux amd64**. Use `v0.0.2` for this release or
 `latest` to follow stable releases.
 
 For a backend listening on the same Linux host at `127.0.0.1:8000`, use
@@ -17,7 +17,7 @@ without `/v1/messages`.
 
 ```sh
 docker run --rm --network host \
-  ghcr.io/84634e1a607a/claude-auto-mode-server-shim:v0.0.1 \
+  ghcr.io/84634e1a607a/claude-auto-mode-server-shim:v0.0.2 \
   --listen 127.0.0.1:8080 --upstream http://127.0.0.1:8000
 ```
 
@@ -27,7 +27,7 @@ The backend must be reachable from the container.
 
 ```sh
 docker run --rm -p 127.0.0.1:8080:8080 \
-  ghcr.io/84634e1a607a/claude-auto-mode-server-shim:v0.0.1 \
+  ghcr.io/84634e1a607a/claude-auto-mode-server-shim:v0.0.2 \
   --upstream "$(jq -er '.env.ANTHROPIC_BASE_URL' ~/.claude/settings.json)"
 ```
 
@@ -172,11 +172,11 @@ billed separately by the backend.
 JSON replies carry `safeguard_results` at the top level. SSE frames stream
 as they arrive, with verdicts inserted into `delta.safeguard_results` in
 the final `message_delta`. The proxy preserves tool IDs, model usage, and
-the final `message_stop`. Use uncompressed JSON requests. The proxy buffers
-Messages requests and non-streaming replies up to 64 MiB each. Oversized
-requests return 413 and oversized JSON responses return 502. The same limit
-applies to each SSE frame and cumulative streamed tool input. Exceeding
-either interrupts the stream.
+the final `message_stop`. Use uncompressed JSON requests. The shim buffers
+Messages requests, reviewed JSON replies, individual SSE events, and pending
+tool inputs in memory. Memory use grows with payload size and concurrency.
+Set an ingress limit appropriate for your host. The v0.0.2 release removes
+the 64 MiB cap present in the published `v0.0.1` image.
 
 ## Verify
 
@@ -215,6 +215,7 @@ logs, context limits, timeout and grade format.
 
 ```sh
 go test -race ./...
+SHIM_LARGE_TEST=1 go test -run ^TestLargeMessages$ .
 go vet ./...
 CLAUDE_BIN="$(command -v claude)" go test -count=1 -run TestClaudeCode -v .
 ```

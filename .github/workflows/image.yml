@@ -24,6 +24,7 @@ jobs:
           test ! -e prompts
           go vet ./...
           go test -race ./...
+          SHIM_LARGE_TEST=1 go test -run ^TestLargeMessages$ .
       - name: Build and smoke-test image
         run: |
           image="auto-mode-shim:$GITHUB_SHA"

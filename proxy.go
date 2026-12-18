@@ -16,7 +16,6 @@ import (
 const (
 	safeguard = "dangerous_tool_use"
 	beta      = "dangerous-tool-use-2026-09-03"
-	maxBody   = 64 << 20
 )
 
 type proxy struct {
@@ -48,7 +47,7 @@ type review struct {
 // Inspect only Messages requests. Keep unknown request fields as raw JSON,
 // including numeric tool arguments that would lose precision as float64.
 func (p *proxy) prepare(r *http.Request) (*review, error) {
-	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, maxBody))
+	body, err := io.ReadAll(r.Body)
 	r.Body.Close()
 	if err != nil {
 		return nil, err
@@ -127,12 +126,7 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost && strings.TrimSuffix(r.URL.Path, "/") == "/v1/messages" {
 		v, err := p.prepare(r)
 		if err != nil {
-			status := http.StatusBadRequest
-			var tooLarge *http.MaxBytesError
-			if errors.As(err, &tooLarge) {
-				status = http.StatusRequestEntityTooLarge
-			}
-			http.Error(w, err.Error(), status)
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		if v != nil {
@@ -164,14 +158,14 @@ func (v *review) modify(res *http.Response) error {
 		return nil
 	}
 	defer body.Close()
-	data, err := io.ReadAll(io.LimitReader(body, maxBody+1))
+	data, err := io.ReadAll(body)
 	if err != nil {
 		return err
 	}
 	var msg object
 	var blocks []block
-	if len(data) > maxBody || json.Unmarshal(data, &msg) != nil || msg == nil {
-		return errors.New("invalid or oversized upstream message")
+	if json.Unmarshal(data, &msg) != nil || msg == nil {
+		return errors.New("invalid upstream message")
 	}
 	if string(msg["type"]) != `"error"` && (msg["error"] == nil || string(msg["error"]) == "null") {
 		if err := json.Unmarshal(msg["content"], &blocks); err != nil {
