@@ -1,0 +1,6 @@
+**
+!go.mod
+!*.go
+!policy/
+!policy/*.txt
+!LICENSE

@@ -1,0 +1,38 @@
+name: Build shim image
+
+on:
+  push:
+    branches: ["**"]
+  workflow_call:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+      - name: Test
+        run: |
+          test ! -e prompts
+          go vet ./...
+          go test -race ./...
+      - name: Build and smoke-test image
+        run: |
+          image="auto-mode-shim:$GITHUB_SHA"
+          docker build -t "$image" .
+          docker run --rm --network none "$image" --help
+          docker save -o image.tar "$image"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: auto-mode-shim-linux-amd64
+          path: image.tar
+          if-no-files-found: error
+          retention-days: 7
