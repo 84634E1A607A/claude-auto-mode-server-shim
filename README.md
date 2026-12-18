@@ -5,17 +5,44 @@ already speak Anthropic Messages, including vLLM and SGLang. The proxy runs
 Auto Mode reviews using the **same endpoint and model** by default. It needs
 no runtime dependencies or changes to the inference server.
 
-## Run
+## Quick start with Docker
 
-Build with Go 1.22 or newer. Use the server's base URL, without `/v1/messages`.
+The public GitHub Container Registry image
+targets **Linux amd64**. Use `v0.0.1` for this release or
+`latest` to follow stable releases.
+
+For a backend listening on the same Linux host at `127.0.0.1:8000`, use
+host networking and bind the proxy to loopback. Pass the backend base URL
+without `/v1/messages`.
 
 ```sh
-go build -o auto-mode-shim .
-./auto-mode-shim --upstream http://127.0.0.1:8000
+docker run --rm --network host \
+  ghcr.io/84634e1a607a/claude-auto-mode-server-shim:v0.0.1 \
+  --listen 127.0.0.1:8080 --upstream http://127.0.0.1:8000
 ```
 
-In a second shell, keep your existing authentication and model settings.
-Point Claude Code at the proxy and start a fresh session.
+If Claude Code already has a remote backend configured, use Docker's default
+bridge network and read only the upstream URL from your settings with `jq`.
+The backend must be reachable from the container.
+
+```sh
+docker run --rm -p 127.0.0.1:8080:8080 \
+  ghcr.io/84634e1a607a/claude-auto-mode-server-shim:v0.0.1 \
+  --upstream "$(jq -er '.env.ANTHROPIC_BASE_URL' ~/.claude/settings.json)"
+```
+
+### Connect Claude Code
+
+In another terminal, start a fresh session. This overrides the endpoint for
+one invocation and keeps your configured model and credentials.
+
+```sh
+claude --permission-mode auto \
+  --settings '{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:8080"}}'
+```
+
+If you configure Claude Code through the shell, keep your authentication
+variables and set the served model explicitly.
 
 ```sh
 ANTHROPIC_BASE_URL=http://127.0.0.1:8080 \
@@ -23,28 +50,30 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 \
   claude --permission-mode auto
 ```
 
-If your endpoint, model and credentials are already in
-`~/.claude/settings.json`, use these commands in separate terminals.
-Only the base URL is overridden for this session. The token stays out of
-the proxy command line.
-
-```sh
-./auto-mode-shim --upstream "$(jq -er '.env.ANTHROPIC_BASE_URL' ~/.claude/settings.json)"
-```
-
-```sh
-claude --permission-mode auto \
-  --settings '{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:8080"}}'
-```
-
 Remove any old `CLAUDE_CODE_AUTO_MODE_SERVER=0` override from your environment
 and settings. No replacement is needed. Leave beta features enabled so Claude
 Code sends `safeguards`. The upstream must already support the other features
 your client uses, including tool calling. This proxy does no API translation.
 
+After the first tool call, check that `/status` shows **Auto mode server**
+as **Enabled**. See [Verify](#verify) for a direct API check.
+
+## Build from source
+
+With Go 1.22 or newer, build and start the standalone proxy.
+
+```sh
+go build -o auto-mode-shim .
+./auto-mode-shim --upstream http://127.0.0.1:8000
+```
+
+To build the container locally, run `docker build -t auto-mode-shim:local .`
+and substitute `auto-mode-shim:local` in either Docker command above.
+Then [connect Claude Code](#connect-claude-code).
+
 ## Classifier prompts
 
-The executable and image embed the original policy in [policy/](policy/).
+The executable and image embed this project’s own [review policy](policy/).
 The system prompt defines the safety rules. The screen and review prompts
 specify the decision thresholds and response format. Evaluate the policy
 with your model and workflow before relying on unattended execution.
@@ -68,25 +97,18 @@ To support section replacement, keep the four headings in
 bullet list. A template without all four sections receives session rules in
 transcript metadata. Keep the response format and score ranges described below.
 
-## Container image
+## Image builds and releases
 
-```sh
-docker build -t auto-mode-shim:local .
-docker run --rm -p 127.0.0.1:8080:8080 \
-  --add-host host.docker.internal:host-gateway \
-  auto-mode-shim:local --upstream http://host.docker.internal:8000
-```
+The [build workflow](.github/workflows/image.yml) tests the proxy and
+smoke-tests the Linux amd64 image. The image runs as UID 65532 and includes
+a static binary, HTTPS CA certificates, and the MIT license. To try a build
+without GHCR, download the workflow artifact within seven days, unzip it,
+and run `docker load -i image.tar`. Docker prints the resulting image tag.
 
-Use a backend address reachable from inside the container. The final image
-runs as UID 65532 and contains a static executable and a CA bundle for HTTPS.
-GitHub Actions runs the tests on pushes, pull requests and manual dispatches,
-then builds and checks a Linux amd64 image. Download the workflow artifact,
-unzip it, and run `docker load -i image.tar`. The tag is `auto-mode-shim`
-followed by a colon and the full commit SHA. Artifacts expire after seven days.
-
-The publish workflow runs on version tags such as `v1.2.3` and `v1.2.3-rc.1`.
-It publishes the tested image to `ghcr.io/<owner>/<repository>:<tag>` using
-the GitHub Actions token. Only stable tags also update `latest`.
+The [publish workflow](.github/workflows/publish.yml) pushes that tested image
+to `ghcr.io/84634e1a607a/claude-auto-mode-server-shim` on version tags.
+Stable releases update `latest`. Prereleases such as `v1.2.3-rc.1` only
+publish their version tag.
 
 ## Configuration
 
