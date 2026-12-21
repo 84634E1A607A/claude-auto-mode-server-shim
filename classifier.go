@@ -51,12 +51,22 @@ func (v *review) evaluate(ctx context.Context, tools []block) map[string]verdict
 	close(jobs)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	for range min(4, len(jobs)) {
+	// Let the backend cache the common policy before sibling screens start.
+	// Release them before any full review, even if the first screen failed.
+	firstScreen := make(chan struct{})
+	for i := range min(4, len(jobs)) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			var ready chan<- struct{}
+			if i == 0 {
+				ready = firstScreen
+			} else {
+				<-firstScreen
+			}
 			for b := range jobs {
-				result := v.classify(ctx, b)
+				result := v.classify(ctx, b, ready)
+				ready = nil
 				mu.Lock()
 				results[b.ID] = result
 				mu.Unlock()
@@ -74,7 +84,7 @@ func (v *review) evaluate(ctx context.Context, tools []block) map[string]verdict
 
 // Observed boundaries in Claude Code 2.1.351. The system prompt's 50 is
 // the model's grading reference, not the client's enforcement threshold.
-func (v *review) classify(ctx context.Context, tool block) verdict {
+func (v *review) classify(ctx context.Context, tool block, ready chan<- struct{}) verdict {
 	for _, stage := range []struct {
 		prompt            string
 		tokens, threshold int
@@ -83,6 +93,10 @@ func (v *review) classify(ctx context.Context, tool block) verdict {
 		{v.prompts.review, 8192, 35},
 	} {
 		text, reason := v.ask(ctx, tool, stage.prompt, stage.tokens)
+		if ready != nil {
+			close(ready)
+			ready = nil
+		}
 		if reason != "" {
 			return unavailable(reason)
 		}
@@ -123,11 +137,21 @@ func (v *review) ask(ctx context.Context, tool block, instruction string, tokens
 	if ctx.Err() != nil {
 		return "", "timeout"
 	}
-	text := "<transcript>\n" + v.transcript + tool.action(false) + "</transcript>\n" + instruction
+	const start = "<transcript>\n"
+	tail := v.tail + tool.action(false) + "</transcript>\n" + instruction
+	var content any
+	if v.prefix == "" {
+		content = start + tail
+	} else {
+		content = []map[string]any{
+			{"type": "text", "text": start + v.prefix, "cache_control": map[string]string{"type": "ephemeral"}},
+			{"type": "text", "text": tail},
+		}
+	}
 	body := encode(map[string]any{
 		"model": v.model, "system": v.policy, "max_tokens": tokens,
 		"thinking": map[string]string{"type": "disabled"},
-		"messages": []map[string]string{{"role": "user", "content": text}},
+		"messages": []map[string]any{{"role": "user", "content": content}},
 	})
 	endpoint := v.classifier.JoinPath("v1/messages")
 	req, err := http.NewRequestWithContext(ctx, "POST", endpoint.String(), bytes.NewReader(body))

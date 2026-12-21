@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -139,15 +140,55 @@ func (b block) action(history bool) string {
 	return string(encode(entry)) + "\n"
 }
 
+// Consecutive turns often repeat the same workspace snapshot for different
+// tools. Keep the ordered ID-to-context mapping. Leave unfamiliar shapes alone.
+func compactPriorTurns(ctx object) {
+	raw := ctx["prior_turn_context"]
+	var rows []object
+	if len(raw) == 0 || json.Unmarshal(raw, &rows) != nil || len(rows) < 2 {
+		return
+	}
+	type group struct {
+		IDs     []string        `json:"tool_use_ids"`
+		Context json.RawMessage `json:"context"`
+	}
+	var groups []group
+	for _, row := range rows {
+		state := row["context"]
+		var ids []string
+		if len(row) != 2 || len(state) == 0 || state[0] != '{' ||
+			json.Unmarshal(row["tool_use_ids"], &ids) != nil || len(ids) == 0 {
+			return
+		}
+		for _, id := range ids {
+			if id == "" {
+				return
+			}
+		}
+		n := len(groups)
+		if n > 0 && bytes.Equal(groups[n-1].Context, state) {
+			groups[n-1].IDs = append(groups[n-1].IDs, ids...)
+		} else {
+			groups = append(groups, group{ids, state})
+		}
+	}
+	if len(groups) < len(rows) {
+		ctx["prior_turn_context"] = encode(groups)
+	}
+}
+
 // Recreate the client's JSONL transcript. Raw tool output, system reminders,
 // images and model thinking are not user instructions. Only record outcomes.
-func transcript(raw json.RawMessage, ctx object) string {
+func transcript(raw json.RawMessage, ctx object) (prefix, tail string) {
 	var messages []struct {
 		Role    string
 		Content json.RawMessage
 	}
 	_ = json.Unmarshal(raw, &messages)
 	const budget = 64 << 10
+	// Move the window in steps so appends do not invalidate its entire
+	// prefix. Keep at least the old window, plus up to one step of slack.
+	const step = 8 << 10
 	var first string
 	var recent []string
 	used := 0
@@ -157,9 +198,11 @@ func transcript(raw json.RawMessage, ctx object) string {
 		}
 		recent = append(recent, line)
 		used += len(line)
-		for used > budget {
-			used -= len(recent[0])
-			recent = recent[1:]
+		if used > budget+step {
+			for used > budget {
+				used -= len(recent[0])
+				recent = recent[1:]
+			}
 		}
 	}
 	for _, m := range messages {
@@ -199,5 +242,11 @@ func transcript(raw json.RawMessage, ctx object) string {
 			}
 		}
 	}
-	return first + strings.Join(recent, "") + string(encode(map[string]object{"meta": ctx})) + "\n"
+	// Only complete JSONL records belong in the stable cache block.
+	// Metadata can change on each request and stays with the current action.
+	compactPriorTurns(ctx)
+	history := first + strings.Join(recent, "")
+	boundary := len(history) / step * step
+	cut := strings.LastIndexByte(history[:boundary], '\n') + 1
+	return history[:cut], history[cut:] + string(encode(map[string]object{"meta": ctx})) + "\n"
 }

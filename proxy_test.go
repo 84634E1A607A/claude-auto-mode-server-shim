@@ -337,3 +337,115 @@ func TestCancel(t *testing.T) {
 		t.Error(got)
 	}
 }
+
+func TestScreenBeforeFanout(t *testing.T) {
+	for _, first := range []string{"review", "error"} {
+		t.Run(first, func(t *testing.T) {
+			started := make(chan int, 4)
+			release := make(chan struct{})
+			finish := make(chan struct{})
+			var calls atomic.Int32
+			p := testProxy(t, func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					Tokens int `json:"max_tokens"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+				}
+				lead := calls.Add(1) == 1
+				started <- req.Tokens
+				if lead {
+					<-release
+					if first == "error" {
+						w.WriteHeader(503)
+						return
+					}
+					fmt.Fprint(w, `{"content":[{"type":"text","text":"<severity>50</severity>"}]}`)
+					return
+				}
+				<-finish
+				fmt.Fprint(w, `{"content":[{"type":"text","text":"<severity>1</severity>"}]}`)
+			})
+			v := review{proxy: p, model: "test", policy: "policy"}
+			var tools []block
+			for _, name := range []string{"First", "Second", "Third"} {
+				tools = append(tools, block{ID: name, Name: name, Input: json.RawMessage("{}")})
+			}
+			results := make(chan map[string]verdict, 1)
+			go func() { results <- v.evaluate(context.Background(), tools) }()
+			t.Cleanup(func() { close(finish); close(release) })
+			next := func() int {
+				select {
+				case tokens := <-started:
+					return tokens
+				case <-time.After(time.Second):
+					t.Fatal("timed out waiting for classifier")
+					return 0
+				}
+			}
+			if next() != 64 {
+				t.Fatal("expected an initial screen")
+			}
+			select {
+			case <-started:
+				t.Fatal("sibling raced the first screen")
+			case <-time.After(50 * time.Millisecond):
+			}
+			release <- struct{}{}
+			// All remaining screens must start while the full review is blocked.
+			want := map[int]int{64: 2}
+			if first == "review" {
+				want[8192] = 1
+			}
+			for len(want) > 0 {
+				n := next()
+				if want[n] == 0 {
+					t.Fatalf("unexpected max_tokens %d", n)
+				}
+				want[n]--
+				if want[n] == 0 {
+					delete(want, n)
+				}
+			}
+			for range int(calls.Load()) - 1 {
+				finish <- struct{}{}
+			}
+			got := <-results
+			if got["Second"].Outcome != "not_flagged" || got["Third"].Outcome != "not_flagged" ||
+				(first == "error" && got["First"].Type != "unavailable") ||
+				(first == "review" && got["First"].Outcome != "not_flagged") {
+				t.Fatalf("unexpected verdicts: %+v", got)
+			}
+		})
+	}
+}
+
+func TestClassifierCacheBlock(t *testing.T) {
+	history := strings.Repeat("{\"user\":\"read\"}\n", 600)
+	p := testProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct {
+				Content []struct {
+					Type, Text string
+					Cache      object `json:"cache_control"`
+				}
+			}
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) != 1 || len(req.Messages[0].Content) != 2 {
+			t.Error("expected two text blocks in one user message")
+			w.WriteHeader(400)
+			return
+		}
+		a, b := req.Messages[0].Content[0], req.Messages[0].Content[1]
+		if a.Type != "text" || a.Text != "<transcript>\n"+history || string(a.Cache["type"]) != `"ephemeral"` ||
+			b.Type != "text" || b.Cache != nil || b.Text != "{\"meta\":{}}\n{\"Read\":{}}\n</transcript>\n"+screenPrompt {
+			t.Error("wrong cache boundary or changed transcript")
+		}
+		fmt.Fprint(w, `{"content":[{"type":"text","text":"<severity>1</severity>"}]}`)
+	})
+	v := review{proxy: p, model: "test", policy: "policy", prefix: history, tail: "{\"meta\":{}}\n"}
+	got := v.evaluate(context.Background(), []block{{ID: "x", Name: "Read", Input: json.RawMessage("{}")}})
+	if got["x"].Outcome != "not_flagged" {
+		t.Fatal(got)
+	}
+}

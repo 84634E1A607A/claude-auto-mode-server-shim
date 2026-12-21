@@ -1,8 +1,10 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -33,5 +35,45 @@ func TestLoadPrompts(t *testing.T) {
 	write("review.txt", "   ")
 	if _, err := loadPrompts(d); err == nil {
 		t.Fatal("accepted blank review")
+	}
+}
+
+func TestPriorContexts(t *testing.T) {
+	const a = `{"tool_use_ids":["a"],"context":{"cwd":"one"}}`
+	const b = `{"tool_use_ids":["b","c"],"context":{"cwd":"one"}}`
+	const c = `{"tool_use_ids":["d"],"context":{"cwd":"two"}}`
+	for _, tt := range []struct{ in, want string }{
+		{a + "," + b + "," + c + "," + a, `{"tool_use_ids":["a","b","c"],"context":{"cwd":"one"}},` + c + "," + a},
+		{a + "," + b + `,{"tool_use_ids":["x"],"context":{},"extra":1}`, ""},
+		{a + "," + b + `,{"tool_use_ids":[null],"context":{}}`, ""},
+	} {
+		ctx := object{"prior_turn_context": []byte("[" + tt.in + "]")}
+		compactPriorTurns(ctx)
+		want := tt.want
+		if want == "" {
+			want = tt.in
+		}
+		if got := string(ctx["prior_turn_context"]); got != "["+want+"]" {
+			t.Fatalf("prior contexts: %s", got)
+		}
+	}
+}
+
+func TestHistoryCacheBoundary(t *testing.T) {
+	var messages []map[string]string
+	var previous string
+	for i := 1; i <= 76; i++ {
+		// Each assistant record occupies exactly 1 KiB including the newline.
+		line := fmt.Sprintf("%04d", i) + strings.Repeat("x", 1024-4-len("{\"assistant\":\"\"}\n"))
+		messages = append(messages, map[string]string{"role": "assistant", "content": line})
+		prefix, tail := transcript(encode(messages), object{"v": encode(i)})
+		history := strings.TrimSuffix(prefix+tail, fmt.Sprintf("{\"meta\":{\"v\":%d}}\n", i))
+		if len(history) > 72<<10 || len(history) < min(i, 64)<<10 || !strings.Contains(history, line) {
+			t.Fatalf("bad history window at %d: %d bytes", i, len(history))
+		}
+		if len(prefix)%8192 != 0 || i%8 != 0 && i != 73 && prefix != previous {
+			t.Fatalf("unstable prefix at %d: %d bytes", i, len(prefix))
+		}
+		previous = prefix
 	}
 }

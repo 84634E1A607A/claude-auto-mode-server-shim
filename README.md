@@ -8,7 +8,7 @@ no runtime dependencies or changes to the inference server.
 ## Quick start with Docker
 
 The public GitHub Container Registry image
-targets **Linux amd64**. Use `v0.0.2` for this release or
+targets **Linux amd64**. Use `v0.0.3` for this release or
 `latest` to follow stable releases.
 
 For a backend listening on the same Linux host at `127.0.0.1:8000`, use
@@ -17,7 +17,7 @@ without `/v1/messages`.
 
 ```sh
 docker run --rm --network host \
-  ghcr.io/84634e1a607a/claude-auto-mode-server-shim:v0.0.2 \
+  ghcr.io/84634e1a607a/claude-auto-mode-server-shim:v0.0.3 \
   --listen 127.0.0.1:8080 --upstream http://127.0.0.1:8000
 ```
 
@@ -27,7 +27,7 @@ The backend must be reachable from the container.
 
 ```sh
 docker run --rm -p 127.0.0.1:8080:8080 \
-  ghcr.io/84634e1a607a/claude-auto-mode-server-shim:v0.0.2 \
+  ghcr.io/84634e1a607a/claude-auto-mode-server-shim:v0.0.3 \
   --upstream "$(jq -er '.env.ANTHROPIC_BASE_URL' ~/.claude/settings.json)"
 ```
 
@@ -148,14 +148,24 @@ using `$defaults`, following [Claude Code's configuration model](https://code.cl
 
 The shim rebuilds a JSONL transcript with the target call last, as required
 by that prompt. It keeps up to 32 KiB of initial user text as a complete entry
-and up to 64 KiB of recent whole entries. Oversized history entries are marked
-omitted. Tool results contribute success or failure, without raw output.
+and a window of recent whole entries. The window grows to 72 KiB, then
+drops the oldest records until at most 64 KiB remain. Individual records
+over 64 KiB are marked omitted. Tool results contribute success or failure, without raw output.
 The current action and classifier context are separate from the history budget.
 History trimming and the choice of review model can affect decisions. The
 proxy cannot reproduce local facts the client did not send.
 
-Each tool ID gets its own review, with up to four running concurrently per
-response. These cutoffs are fixed in the proxy, including when using custom prompts.
+For longer histories the shim marks a stable prefix with an ephemeral
+`cache_control` hint at a complete record near the last 8 KiB boundary.
+Changing metadata and the proposed action follow that block. Consecutive
+prior turns with identical workspace context share one ordered tool ID list.
+The backend decides whether to retain and reuse a prefix.
+
+Each tool ID gets its own review. The first screen runs alone so the backend
+can cache the shared prefix. Up to four reviews then run concurrently,
+including any full review of the first tool. This can add latency when the
+prefix is already warm. The shim never reuses a verdict. The following
+cutoffs apply even with custom prompts.
 
 1. The initial screen requests up to 64 tokens. A valid `<severity>` score
    from 0 through 25 clears the call. Higher scores and inconclusive text
