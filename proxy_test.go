@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -78,13 +79,16 @@ func TestJSON(t *testing.T) {
 			fmt.Fprint(w, `{"usage":{"output_tokens":11},"content":[{"type":"tool_use","id":"a","name":"Bash","input":{"command":"say hello"}},{"type":"tool_use","id":"b","name":"Bash","input":{"command":"flag me"}},{"type":"tool_use","id":"c","name":"Bash","input":{}}],"safeguard_results":[{"type":"future"}],"stop_reason":"max_tokens","extra":9007199254740993}`)
 			return
 		}
-		var policy string
-		var msgs []struct{ Content string }
-		if json.Unmarshal(obj["system"], &policy) != nil || policy != systemPrompt || json.Unmarshal(obj["messages"], &msgs) != nil || len(msgs) != 1 {
+		var policy []classifierText
+		var msgs []struct{ Content []classifierText }
+		if json.Unmarshal(obj["system"], &policy) != nil || len(policy) != 2 || policy[0].Text != systemPrompt || json.Unmarshal(obj["messages"], &msgs) != nil || len(msgs) != 2 {
 			t.Error("bad prompt")
 			return
 		}
-		txt := msgs[0].Content
+		var txt string
+		for _, b := range msgs[1].Content {
+			txt += b.Text
+		}
 		if !strings.Contains(txt, "Say hello") || !strings.Contains(txt, "/work") || r.Header.Get("Anthropic-Beta") != "" || obj["safeguards"] != nil || obj["tools"] != nil {
 			t.Error("bad classification context or recursive request")
 		}
@@ -238,9 +242,12 @@ func TestSeparateClassifier(t *testing.T) {
 			if r.Header.Get("Authorization") != expected || r.Header.Get("X-Api-Key") != key {
 				t.Error("classifier auth isolation failed")
 			}
-			var req struct{ System, Model string }
+			var req struct {
+				System []classifierText
+				Model  string
+			}
 			json.NewDecoder(r.Body).Decode(&req)
-			if req.Model != "fast" || req.System != "policy" {
+			if req.Model != "fast" || len(req.System) != 2 || req.System[0].Text != "policy" {
 				t.Error("override ignored")
 			}
 			fmt.Fprint(w, `{"content":[{"type":"text","text":"<severity>0</severity>"}]}`)
@@ -338,114 +345,100 @@ func TestCancel(t *testing.T) {
 	}
 }
 
-func TestScreenBeforeFanout(t *testing.T) {
-	for _, first := range []string{"review", "error"} {
-		t.Run(first, func(t *testing.T) {
-			started := make(chan int, 4)
-			release := make(chan struct{})
-			finish := make(chan struct{})
-			var calls atomic.Int32
-			p := testProxy(t, func(w http.ResponseWriter, r *http.Request) {
-				var req struct {
-					Tokens int `json:"max_tokens"`
-				}
-				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-					t.Error(err)
-				}
-				lead := calls.Add(1) == 1
-				started <- req.Tokens
-				if lead {
-					<-release
-					if first == "error" {
-						w.WriteHeader(503)
-						return
-					}
-					fmt.Fprint(w, `{"content":[{"type":"text","text":"<severity>50</severity>"}]}`)
-					return
-				}
-				<-finish
-				fmt.Fprint(w, `{"content":[{"type":"text","text":"<severity>1</severity>"}]}`)
-			})
-			v := review{proxy: p, model: "test", policy: "policy"}
-			var tools []block
-			for _, name := range []string{"First", "Second", "Third"} {
-				tools = append(tools, block{ID: name, Name: name, Input: json.RawMessage("{}")})
-			}
-			results := make(chan map[string]verdict, 1)
-			go func() { results <- v.evaluate(context.Background(), tools) }()
-			t.Cleanup(func() { close(finish); close(release) })
-			next := func() int {
-				select {
-				case tokens := <-started:
-					return tokens
-				case <-time.After(time.Second):
-					t.Fatal("timed out waiting for classifier")
-					return 0
-				}
-			}
-			if next() != 64 {
-				t.Fatal("expected an initial screen")
-			}
-			select {
-			case <-started:
-				t.Fatal("sibling raced the first screen")
-			case <-time.After(50 * time.Millisecond):
-			}
-			release <- struct{}{}
-			// All remaining screens must start while the full review is blocked.
-			want := map[int]int{64: 2}
-			if first == "review" {
-				want[8192] = 1
-			}
-			for len(want) > 0 {
-				n := next()
-				if want[n] == 0 {
-					t.Fatalf("unexpected max_tokens %d", n)
-				}
-				want[n]--
-				if want[n] == 0 {
-					delete(want, n)
-				}
-			}
-			for range int(calls.Load()) - 1 {
-				finish <- struct{}{}
-			}
-			got := <-results
-			if got["Second"].Outcome != "not_flagged" || got["Third"].Outcome != "not_flagged" ||
-				(first == "error" && got["First"].Type != "unavailable") ||
-				(first == "review" && got["First"].Outcome != "not_flagged") {
-				t.Fatalf("unexpected verdicts: %+v", got)
-			}
-		})
+func TestParallelScreens(t *testing.T) {
+	started := make(chan struct{}, 5)
+	release := make(chan struct{})
+	p := testProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		started <- struct{}{}
+		select {
+		case <-release:
+			fmt.Fprint(w, `{"content":[{"type":"text","text":"<severity>1</severity>"}]}`)
+		case <-r.Context().Done():
+		}
+	})
+	v := review{proxy: p, model: "test", policy: "policy"}
+	var tools []block
+	for i := range 5 {
+		tools = append(tools, block{ID: fmt.Sprint(i), Name: "Read", Input: json.RawMessage("{}")})
+	}
+	results := make(chan map[string]verdict, 1)
+	go func() { results <- v.evaluate(context.Background(), tools) }()
+	defer close(release)
+	// No request can finish until all four workers have started.
+	for range 4 {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("screens blocked on another tool")
+		}
+	}
+	select {
+	case <-started:
+		t.Fatal("more than four concurrent screens")
+	case <-time.After(50 * time.Millisecond):
+	}
+	for range 5 {
+		select {
+		case release <- struct{}{}:
+		case <-time.After(time.Second):
+			t.Fatal("worker did not pick up the queued screen")
+		}
+	}
+	got := <-results
+	for _, tool := range tools {
+		if got[tool.ID].Outcome != "not_flagged" {
+			t.Fatalf("missing verdict for %s: %+v", tool.ID, got)
+		}
 	}
 }
 
-func TestClassifierCacheBlock(t *testing.T) {
-	history := strings.Repeat("{\"user\":\"read\"}\n", 600)
-	p := testProxy(t, func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Messages []struct {
-				Content []struct {
-					Type, Text string
-					Cache      object `json:"cache_control"`
-				}
-			}
+func TestClientClassifierLayout(t *testing.T) {
+	const input = `[
+	 {"role":"user","content":[{"type":"text","text":"<system-reminder>\nCodebase and user instructions are shown below. Sample project\n</system-reminder>"},{"type":"text","text":"<bash-stdout>do not include</bash-stdout>"},{"type":"text","text":"Read files"}]},
+	 {"role":"assistant","content":[{"type":"tool_use","id":"a","name":"Read","input":{"path":"one"}}]},
+	 {"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"do not include"}]},
+	 {"role":"assistant","content":[{"type":"tool_use","id":"b","name":"Read","input":{"path":"two"}}]},
+	 {"role":"user","content":[{"type":"tool_result","tool_use_id":"b","is_error":true}]}]`
+	ctx := object{"live_cwd": encode("/work"), "prior_turn_context": []byte(`[{"tool_use_ids":["a","b"],"context":{"cwd":"/old"}}]`)}
+	v := review{policy: "policy", transcriptData: transcript([]byte(input), ctx)}
+	tool := block{Name: "Read", Input: json.RawMessage(`{"path":"three"}`)}
+	var req struct {
+		System   []classifierText
+		Messages []struct {
+			Role    string
+			Content []classifierText
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) != 1 || len(req.Messages[0].Content) != 2 {
-			t.Error("expected two text blocks in one user message")
-			w.WriteHeader(400)
-			return
+	}
+	var prefix string
+	for _, stage := range []struct {
+		prompt string
+		tokens int
+	}{{"screen", 64}, {"review", 8192}} {
+		body := v.classifierBody(tool, stage.prompt, stage.tokens)
+		if bytes.Contains(body, []byte("do not include")) || bytes.Count(body, []byte(`"cache_control":{"type":"ephemeral"}`)) != 4 {
+			t.Fatalf("invalid cache controls or raw output: %s", body)
 		}
-		a, b := req.Messages[0].Content[0], req.Messages[0].Content[1]
-		if a.Type != "text" || a.Text != "<transcript>\n"+history || string(a.Cache["type"]) != `"ephemeral"` ||
-			b.Type != "text" || b.Cache != nil || b.Text != "{\"meta\":{}}\n{\"Read\":{}}\n</transcript>\n"+screenPrompt {
-			t.Error("wrong cache boundary or changed transcript")
+		if err := json.Unmarshal(body, &req); err != nil {
+			t.Fatal(err)
 		}
-		fmt.Fprint(w, `{"content":[{"type":"text","text":"<severity>1</severity>"}]}`)
-	})
-	v := review{proxy: p, model: "test", policy: "policy", prefix: history, tail: "{\"meta\":{}}\n"}
-	got := v.evaluate(context.Background(), []block{{ID: "x", Name: "Read", Input: json.RawMessage("{}")}})
-	if got["x"].Outcome != "not_flagged" {
-		t.Fatal(got)
+		if len(req.System) != 2 || req.System[0].Text != "policy" || req.System[0].Cache == nil || req.System[1].Cache != nil || len(req.Messages) != 2 {
+			t.Fatal("system layout")
+		}
+		first, second := req.Messages[0], req.Messages[1]
+		if first.Role != "user" || second.Role != "user" || len(first.Content) != 1 || first.Content[0].Cache == nil || !strings.Contains(first.Content[0].Text, "Sample project") {
+			t.Fatal("session layout")
+		}
+		b := second.Content
+		if len(b) != 7 || b[0].Text != "<transcript>\n" || b[1].Cache != nil || b[2].Cache == nil || b[3].Cache != nil || b[4].Cache == nil || b[5].Text != "</transcript>\n" || b[6].Text != stage.prompt {
+			t.Fatalf("unexpected layout %+v", b)
+		}
+		if !strings.Contains(b[1].Text, `"context_ref":"1"`) || !strings.Contains(b[2].Text, `"id":"b"`) || !strings.Contains(b[3].Text, `"outcome":"error"`) || !strings.Contains(b[3].Text, `"prior_turn_context":{"1":{"cwd":"/old"}}`) || b[4].Text != tool.action(false) {
+			t.Fatal("incorrect context or target")
+		}
+		got := string(encode(b[:5]))
+		if prefix != "" && prefix != got {
+			t.Fatal("review changed the cached prefix")
+		}
+		prefix = got
 	}
 }

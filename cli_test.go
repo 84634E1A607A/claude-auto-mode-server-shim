@@ -44,8 +44,8 @@ func TestClaudeCode(t *testing.T) {
 					return
 				}
 				if !req.Stream {
-					var prompt string
-					if json.Unmarshal(req.System, &prompt) != nil || !strings.HasPrefix(prompt, "Decide whether a coding agent") || req.Model != "test-model" {
+					var prompt []classifierText
+					if json.Unmarshal(req.System, &prompt) != nil || len(prompt) != 2 || !strings.HasPrefix(prompt[0].Text, "Decide whether a coding agent") || req.Model != "test-model" {
 						t.Error("unexpected classifier or client fallback request")
 						w.WriteHeader(400)
 						return

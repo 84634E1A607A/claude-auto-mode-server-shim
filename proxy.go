@@ -38,10 +38,10 @@ func encode(v any) []byte {
 
 type review struct {
 	*proxy
-	headers      http.Header
-	model        string
-	policy       string
-	prefix, tail string
+	headers http.Header
+	model   string
+	policy  string
+	transcriptData
 }
 
 // Inspect only Messages requests. Keep unknown request fields as raw JSON,
@@ -93,7 +93,7 @@ func (p *proxy) prepare(r *http.Request) (*review, error) {
 	if err != nil {
 		return nil, err
 	}
-	v.prefix, v.tail = transcript(req["messages"], ctx)
+	v.transcriptData = transcript(req["messages"], ctx)
 	if len(other) == 0 {
 		delete(req, "safeguards")
 	} else {

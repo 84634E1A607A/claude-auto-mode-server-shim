@@ -48,7 +48,7 @@ func TestPriorContexts(t *testing.T) {
 		{a + "," + b + `,{"tool_use_ids":[null],"context":{}}`, ""},
 	} {
 		ctx := object{"prior_turn_context": []byte("[" + tt.in + "]")}
-		compactPriorTurns(ctx)
+		compactPriorTurns(ctx, nil)
 		want := tt.want
 		if want == "" {
 			want = tt.in
@@ -66,14 +66,50 @@ func TestHistoryCacheBoundary(t *testing.T) {
 		// Each assistant record occupies exactly 1 KiB including the newline.
 		line := fmt.Sprintf("%04d", i) + strings.Repeat("x", 1024-4-len("{\"assistant\":\"\"}\n"))
 		messages = append(messages, map[string]string{"role": "assistant", "content": line})
-		prefix, tail := transcript(encode(messages), object{"v": encode(i)})
-		history := strings.TrimSuffix(prefix+tail, fmt.Sprintf("{\"meta\":{\"v\":%d}}\n", i))
+		data := transcript(encode(messages), object{})
+		history := data.history[0].Text
 		if len(history) > 72<<10 || len(history) < min(i, 64)<<10 || !strings.Contains(history, line) {
 			t.Fatalf("bad history window at %d: %d bytes", i, len(history))
 		}
-		if len(prefix)%8192 != 0 || i%8 != 0 && i != 73 && prefix != previous {
-			t.Fatalf("unstable prefix at %d: %d bytes", i, len(prefix))
+		if i != 73 && !strings.HasPrefix(history, previous) {
+			t.Fatalf("unstable prefix at %d: %d bytes", i, len(history))
 		}
-		previous = prefix
+		previous = history
+	}
+}
+
+func TestPriorContextFallback(t *testing.T) {
+	for _, ids := range []string{`["a","trimmed"]`, `["a","a"]`} {
+		raw := `[{"tool_use_ids":` + ids + `,"context":{"cwd":"one"}}]`
+		ctx := object{"prior_turn_context": []byte(raw)}
+		const original = `{"Read":{},"id":"a"}`
+		records := []historyRecord{{line: original, action: true, id: "a"}}
+		compactPriorTurns(ctx, records)
+		if records[0].line != original || string(ctx["prior_turn_context"]) != raw {
+			t.Fatal("partially rewrote ambiguous prior context")
+		}
+	}
+}
+
+func TestHistoryMovesCacheMarker(t *testing.T) {
+	var messages []map[string]any
+	var prev transcriptData
+	for i := 0; i < 5; i++ {
+		id := fmt.Sprint(i)
+		messages = append(messages, map[string]any{"role": "assistant", "content": []block{{Type: "tool_use", ID: id, Name: "Read", Input: encode(map[string]string{"path": id})}}})
+		ctx := object{"permission_mode": encode("auto"), "live_cwd": encode("/work/" + id)}
+		cur := transcript(encode(messages), ctx)
+		if len(cur.history) != i+2 || cur.history[i].Cache == nil || cur.history[i+1].Cache != nil {
+			t.Fatal("misplaced cache marker")
+		}
+		if i > 0 && cur.session != prev.session {
+			t.Fatal("dynamic facts in session prefix")
+		}
+		for j := 0; j < i; j++ {
+			if cur.history[j].Text != prev.history[j].Text || cur.history[j].Cache != nil {
+				t.Fatal("changed history or left stale cache marker")
+			}
+		}
+		prev = cur
 	}
 }
